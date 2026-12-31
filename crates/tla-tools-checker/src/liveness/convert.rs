@@ -5,7 +5,7 @@
 //! formula it evaluates in the frames of the calls it expanded.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use tla_tools_ast::{Fairness, Quantifier, Span};
 use tla_tools_eval::{Evaluator, Frames, SpecExpr, Value};
@@ -114,13 +114,13 @@ impl<'e> Translation<'e> {
             .map_err(|error| Failure::Eval(error.to_string()))
     }
 
-    fn atom(&mut self, kind: AtomKind) -> Rc<Atom> {
+    fn atom(&mut self, kind: AtomKind) -> Arc<Atom> {
         self.atoms += 1;
         let slot = self.state_atoms;
         if !matches!(kind, AtomKind::Action { .. }) {
             self.state_atoms += 1;
         }
-        Rc::new(Atom { id: self.atoms, slot, kind })
+        Arc::new(Atom { id: self.atoms, slot, kind })
     }
 
     /// The number of state predicates among the atoms.

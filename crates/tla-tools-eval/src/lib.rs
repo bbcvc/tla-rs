@@ -15,6 +15,7 @@ mod scope;
 mod stdlib;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use config::{Model, OperatorTable, bind_model, config_value};
@@ -118,8 +119,13 @@ pub type State = Arc<[Value]>;
 
 /// A handle to an evaluator. Clones share the specification, the constants, and the runtime, so
 /// that lazy values can keep the evaluator they need.
+/// Unique identifier for each [`Evaluator`] instance so thread-local caches never collide across
+/// specs or test cases running on the same thread.
+static NEXT_EVALUATOR_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct Evaluator {
+    pub(crate) id: u64,
     pub(crate) spec: Arc<Spec>,
     /// By [`tla_tools_resolve::ConstId`].
     pub(crate) constants: Arc<[ConstBinding]>,
@@ -151,7 +157,6 @@ pub struct Evaluator {
     pub(crate) is_cached_state_definition: Arc<[bool]>,
     /// Whether each definition may read the next state, by [`DefId`].
     pub(crate) reads_next_state: Arc<[bool]>,
-    pub(crate) state_values: Arc<Mutex<env::StateValues>>,
     pub(crate) constant_values: Arc<[OnceLock<Value>]>,
     /// TLC's `TLCEval`, and the applications of it whose argument TLC normalizes, by address.
     pub(crate) tlc_eval: Option<DefId>,
@@ -211,6 +216,7 @@ impl Evaluator {
             tlc_eval.map(|def| eval::normalizing_evaluations(&spec, def)).unwrap_or_default(),
         );
         Self {
+            id: NEXT_EVALUATOR_ID.fetch_add(1, Ordering::Relaxed),
             spec,
             constants: constants.into(),
             natives,
@@ -225,7 +231,6 @@ impl Evaluator {
             let_reads,
             is_cached_state_definition,
             reads_next_state,
-            state_values: Arc::default(),
             constant_values,
             tlc_eval,
             normalizing_evaluations,

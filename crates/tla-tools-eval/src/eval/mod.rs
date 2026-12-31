@@ -155,8 +155,18 @@ impl Evaluator {
             ExprKind::SetEnum(items) => self.set_enum(items, expr, env),
             ExprKind::SetFilter { bound, pred } => self.set_filter(bound, pred, expr, env),
             ExprKind::SetMap { body, bounds } => self.set_map(bounds, body, expr, env),
-            ExprKind::Tuple(items) => self.eval_all(items, env).map(Value::tuple),
-            ExprKind::Record(fields) => self.record(fields, env),
+            ExprKind::Tuple(items) => {
+                let keep_lazy = std::mem::replace(&mut env.keep_lazy, false);
+                let result = self.eval_all(items, env).map(Value::tuple);
+                env.keep_lazy = keep_lazy;
+                result
+            }
+            ExprKind::Record(fields) => {
+                let keep_lazy = std::mem::replace(&mut env.keep_lazy, false);
+                let result = self.record(fields, env);
+                env.keep_lazy = keep_lazy;
+                result
+            }
             ExprKind::RecordSet(fields) => self.record_set(fields, env),
             ExprKind::FuncSet { domain, range } => self.function_set(domain, range, env),
             ExprKind::Function { bounds, body } => {
@@ -229,7 +239,10 @@ impl Evaluator {
         expr: &Expr,
         env: &mut Env<'_>,
     ) -> Result<Value> {
-        match self.eval(cond, env)? {
+        let keep_lazy = std::mem::replace(&mut env.keep_lazy, false);
+        let decision = self.eval(cond, env);
+        env.keep_lazy = keep_lazy;
+        match decision? {
             Value::Bool(true) => self.eval(then, env),
             Value::Bool(false) => self.eval(otherwise, env),
             value => {

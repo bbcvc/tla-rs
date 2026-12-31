@@ -6,7 +6,8 @@
 //! `p` primes the argument expression. The arguments of a native implementation and of a
 //! built-in operator are evaluated before the call.
 
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use tla_tools_resolve::{Builtin, ConstId, DefBody, DefId, Expr, ExprKind, Local, OpRef, Scope};
 use tla_tools_value::{Error, Value};
@@ -174,17 +175,37 @@ impl Evaluator {
     }
 
     /// The value of the module-level definition `def`, kept for the states it was computed in.
+    /// Stored per worker thread (scoped by evaluator id) to avoid cross-worker lock contention.
     fn state_value(&self, def: DefId, env: &Env<'_>) -> Result<Value> {
-        let lock = || self.state_values.lock().unwrap_or_else(PoisonError::into_inner);
+        thread_local! {
+            static STATE_VALUES: RefCell<(u64, crate::env::StateValues)> =
+                RefCell::new((0, crate::env::StateValues::default()));
+        }
         // A definition that doesn't read the next state gives the same value whatever it is.
         let reads_next = self.reads_next_state[def.index()];
-        if let Some(value) = lock().get(def, reads_next, env) {
+        let cached = STATE_VALUES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != self.id {
+                guard.0 = self.id;
+                guard.1 = crate::env::StateValues::default();
+                return None;
+            }
+            guard.1.get(def, reads_next, env)
+        });
+        if let Some(value) = cached {
             return Ok(value);
         }
         let context = (env.keep_lazy, env.enabled);
         let value = self.enter(def, None, Vec::new(), env.state, env.next, context)?;
         if !value.holds_streamed_set() {
-            lock().keep(def, reads_next, env, value.clone());
+            STATE_VALUES.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if guard.0 != self.id {
+                    guard.0 = self.id;
+                    guard.1 = crate::env::StateValues::default();
+                }
+                guard.1.keep(def, reads_next, env, value.clone());
+            });
         }
         Ok(value)
     }

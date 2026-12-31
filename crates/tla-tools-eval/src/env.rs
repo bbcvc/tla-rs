@@ -265,7 +265,7 @@ struct StateValue {
 }
 
 /// How many values [`StateValues`] keeps before it starts again.
-const STATE_VALUES: usize = 64;
+const STATE_VALUES: usize = 256;
 
 impl StateValues {
     /// The value of `def`, which reads the next state if `reads_next`, computed where `env` is.
