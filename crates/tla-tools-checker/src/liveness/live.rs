@@ -1,7 +1,7 @@
 //! TLC's liveness formulas (`LiveExprNode`), and their normal forms, ported from tla-ts
 //! `tableau.ts`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use tla_tools_eval::Frames;
 use tla_tools_resolve::Level;
@@ -43,21 +43,21 @@ pub enum AtomKind {
     /// When the action is the spec's next-state relation, every step of the behavior graph
     /// but a stuttering one satisfies it, since the search found it as a successor, and it
     /// isn't evaluated.
-    Action { action: Eval, unchanged: Option<Eval>, enabled: Option<Rc<Atom>>, is_next: bool },
+    Action { action: Eval, unchanged: Option<Eval>, enabled: Option<Arc<Atom>>, is_next: bool },
 }
 
 /// A liveness formula.
 #[derive(Clone, Debug)]
 pub enum Live {
     Bool(bool),
-    Atom(Rc<Atom>),
-    Not(Rc<Live>),
-    Always(Rc<Live>),
-    Eventually(Rc<Live>),
+    Atom(Arc<Atom>),
+    Not(Arc<Live>),
+    Always(Arc<Live>),
+    Eventually(Arc<Live>),
     /// The formula in the next state.
-    Next(Rc<Live>),
-    And(Rc<[Live]>),
-    Or(Rc<[Live]>),
+    Next(Arc<Live>),
+    And(Arc<[Live]>),
+    Or(Arc<[Live]>),
 }
 
 /// The largest disjunctive normal form TLC builds.
@@ -65,19 +65,19 @@ pub(super) const MAXIMUM_DISJUNCTS: u64 = 2_147_483_647;
 
 impl Live {
     pub fn not(body: Live) -> Live {
-        Live::Not(Rc::new(body))
+        Live::Not(Arc::new(body))
     }
 
     pub fn always(body: Live) -> Live {
-        Live::Always(Rc::new(body))
+        Live::Always(Arc::new(body))
     }
 
     pub fn eventually(body: Live) -> Live {
-        Live::Eventually(Rc::new(body))
+        Live::Eventually(Arc::new(body))
     }
 
     pub(super) fn next(body: Live) -> Live {
-        Live::Next(Rc::new(body))
+        Live::Next(Arc::new(body))
     }
 
     /// A conjunction, with conjunctions among `operands` flattened into it.
@@ -91,7 +91,7 @@ impl Live {
     }
 
     pub(super) fn pair(is_and: bool, left: Live, right: Live) -> Live {
-        let operands: Rc<[Live]> = vec![left, right].into();
+        let operands: Arc<[Live]> = vec![left, right].into();
         if is_and { Live::And(operands) } else { Live::Or(operands) }
     }
 
@@ -422,7 +422,7 @@ mod tests {
         } else {
             AtomKind::State(eval)
         };
-        Live::Atom(Rc::new(Atom { id, slot: 0, kind }))
+        Live::Atom(Arc::new(Atom { id, slot: 0, kind }))
     }
 
     #[test]

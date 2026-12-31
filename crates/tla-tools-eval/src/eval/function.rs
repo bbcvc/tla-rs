@@ -32,8 +32,11 @@ impl Evaluator {
         env: &mut Env<'_>,
         is_lazy: bool,
     ) -> Result<Value> {
-        let sets =
-            bounds.iter().map(|bound| self.eval(&bound.set, env)).collect::<Result<Vec<_>>>()?;
+        let outer_keep_lazy = std::mem::replace(&mut env.keep_lazy, false);
+        let sets_result =
+            bounds.iter().map(|bound| self.eval(&bound.set, env)).collect::<Result<Vec<_>>>();
+        env.keep_lazy = outer_keep_lazy;
+        let sets = sets_result?;
         let mut factors = Vec::new();
         for (bound, set) in bounds.iter().zip(&sets) {
             factors.extend(binders(&bound.pattern).map(|_| set.clone()));
@@ -98,6 +101,7 @@ impl Evaluator {
                 return Err(Error(STACK_OVERFLOW.to_owned()));
             }
             let mut env = lambda.captured.env();
+            env.keep_lazy = false;
             bind_argument(lambda.bounds.get(), argument, &mut env.frame)?;
             evaluator.eval(lambda.body.get(), &mut env).map_err(|error| Error(error.message))
         });

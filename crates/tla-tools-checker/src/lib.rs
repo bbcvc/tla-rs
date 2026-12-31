@@ -254,7 +254,7 @@ pub fn check<S: Successors + Sync>(
         };
     // TLC builds the liveness checker, which translates the temporal formulas, before it
     // checks the assumptions, and only for a spec with variables.
-    let liveness = match has_variables {
+    let mut liveness = match has_variables {
         true => match liveness::checker::Checker::new(
             &evaluator,
             &plan,
@@ -281,12 +281,13 @@ pub fn check<S: Successors + Sync>(
         };
     }
     let successors = successors(&evaluator);
-    // Several workers find the same states as one only for a model they search without
-    // liveness, postconditions, or effects; and only one worker reports a violation as TLC's
-    // first one, so they leave that to it.
+    // Several workers find the same states as one for any pure model without postconditions or
+    // graph dumps (including liveness); only one worker reports a violation as TLC's first one,
+    // so they fall back to it on any violation or error.
+    let is_reduced = plan.view.is_some() || config.symmetry.is_some();
+    let had_liveness = liveness.is_some();
     let is_parallel = options.workers > 1
         && options.graph.is_none()
-        && liveness.is_none()
         && plan.postconditions.is_empty()
         && plan.possible.is_empty()
         && plan.action_possible.is_empty()
@@ -299,6 +300,8 @@ pub fn check<S: Successors + Sync>(
             &plan,
             &fingerprinter,
             config.check_deadlock,
+            &tlc_order,
+            liveness.take(),
             options.workers,
             &options.progress,
         ),
@@ -312,6 +315,14 @@ pub fn check<S: Successors + Sync>(
                 true => options.progress.after_initial_states(computed),
                 false => options.progress.clone(),
             };
+            let fallback_liveness = if is_parallel && had_liveness {
+                match liveness::checker::Checker::new(&evaluator, &plan, &overrides, is_reduced) {
+                    Ok(checker) => checker,
+                    Err(message) => return Outcome::error(message),
+                }
+            } else {
+                liveness
+            };
             search::search(
                 &successors,
                 &evaluator,
@@ -319,7 +330,7 @@ pub fn check<S: Successors + Sync>(
                 &fingerprinter,
                 config.check_deadlock,
                 &tlc_order,
-                liveness,
+                fallback_liveness,
                 &progress,
                 options.graph.as_deref(),
             )

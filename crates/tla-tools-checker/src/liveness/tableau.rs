@@ -422,7 +422,7 @@ pub fn solutions(formula: &Live) -> Result<Vec<Solution>, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::*;
     use crate::liveness::live::{Atom, Eval};
@@ -434,7 +434,7 @@ mod tests {
         } else {
             AtomKind::State(eval)
         };
-        Live::Atom(Rc::new(Atom { id, slot: 0, kind }))
+        Live::Atom(Arc::new(Atom { id, slot: 0, kind }))
     }
 
     #[test]

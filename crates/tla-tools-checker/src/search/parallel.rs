@@ -23,6 +23,7 @@ use tla_tools_eval::{Evaluator, State, Statistics};
 
 use super::{Ending, Search, Successors};
 use crate::fingerprint::Fingerprinter;
+use crate::liveness::checker::{Checker, Explore, LiveSuccessor, LivenessView, PreparedState};
 use crate::plan::{Check, Plan};
 use crate::progress::{Counts, Event, Progress, Ticker};
 use crate::report::OUT_DEGREE_BUCKETS;
@@ -33,8 +34,9 @@ const SHARDS: usize = 256;
 /// How many states a worker takes from the level at a time.
 const CHUNK: usize = 16;
 
-/// The stack of each worker, as large as the search with one worker gets.
-const STACK: usize = 1 << 30;
+/// The stack of each worker, large enough for deep recursive TLA+ evaluations without
+/// reserving 1 GiB of virtual address space per worker thread.
+const STACK: usize = 32 << 20;
 
 /// Where the search with one worker finds a successor: the index in the level of the state it
 /// expands, and the successor's place among those of that state.
@@ -47,11 +49,11 @@ struct Candidate {
     state: State,
 }
 
-/// One shard of the fingerprints: those of the levels expanded, and the successors found in the
-/// level being expanded.
+/// One shard of the fingerprints: those of the levels expanded (with their global state index),
+/// and the successors found in the level being expanded.
 #[derive(Default)]
 struct Shard {
-    seen: HashTable<u128>,
+    seen: HashTable<(u128, u32)>,
     level: HashTable<Candidate>,
 }
 
@@ -71,17 +73,34 @@ impl Seen {
 
     fn contains(&self, fingerprint: u128) -> bool {
         let shard = self.shard(fingerprint).lock().unwrap();
-        shard.seen.find(fingerprint as u64, |&found| found == fingerprint).is_some()
+        shard.seen.find(fingerprint as u64, |&(found, _)| found == fingerprint).is_some()
     }
 
-    /// Adds `fingerprint`, and returns whether it is new.
-    fn insert(&self, fingerprint: u128) -> bool {
+    fn find_index(&self, fingerprint: u128) -> Option<u32> {
+        let shard = self.shard(fingerprint).lock().unwrap();
+        shard.seen.find(fingerprint as u64, |&(found, _)| found == fingerprint).map(|&(_, idx)| idx)
+    }
+
+    /// Adds `fingerprint` with its global `index`, and returns whether it is new.
+    fn insert(&self, fingerprint: u128, index: u32) -> bool {
         let mut shard = self.shard(fingerprint).lock().unwrap();
-        if shard.seen.find(fingerprint as u64, |&found| found == fingerprint).is_some() {
+        if shard.seen.find(fingerprint as u64, |&(found, _)| found == fingerprint).is_some() {
             return false;
         }
-        shard.seen.insert_unique(fingerprint as u64, fingerprint, |&found| found as u64);
+        shard
+            .seen
+            .insert_unique(fingerprint as u64, (fingerprint, index), |&(found, _)| found as u64);
         true
+    }
+
+    /// Updates the stored global index for a fingerprint already inserted during settle.
+    fn set_index(&self, fingerprint: u128, index: u32) {
+        let mut shard = self.shard(fingerprint).lock().unwrap();
+        if let Some(entry) =
+            shard.seen.find_mut(fingerprint as u64, |&(found, _)| found == fingerprint)
+        {
+            entry.1 = index;
+        }
     }
 
     /// Offers a successor found in the level being expanded: it stays unless a level before has
@@ -90,7 +109,7 @@ impl Seen {
     fn offer(&self, fingerprint: u128, key: Key, state: &State) {
         let mut shard = self.shard(fingerprint).lock().unwrap();
         let shard = &mut *shard;
-        if shard.seen.find(fingerprint as u64, |&found| found == fingerprint).is_some() {
+        if shard.seen.find(fingerprint as u64, |&(found, _)| found == fingerprint).is_some() {
             return;
         }
         match shard.level.find_mut(fingerprint as u64, |found| found.fingerprint == fingerprint) {
@@ -116,6 +135,7 @@ struct Level<'a, S: Successors + Sync + ?Sized> {
     plan: &'a Plan,
     fingerprinter: &'a Fingerprinter,
     check_deadlock: bool,
+    record_edges: bool,
     seen: &'a Seen,
     states: &'a [State],
     taken: AtomicUsize,
@@ -125,18 +145,90 @@ struct Level<'a, S: Successors + Sync + ?Sized> {
     stopped: AtomicBool,
 }
 
-/// The new states one worker settled in a level, with where they were found.
-type Settled = Vec<(Key, State)>;
+/// One worker's expansion output: generated count and (when liveness is active) raw in-model edges.
+#[derive(Default)]
+struct Expanded {
+    generated: u64,
+    edges: Vec<(usize, Vec<(u128, State)>)>,
+}
 
-/// Searches with `workers` workers. Gives up when the model has a violation, a deadlock, or
-/// an error, which the search with one worker reports, with whether it reported the initial
-/// states computed.
+/// The new states one worker settled in a level, with their key and fingerprint.
+type Settled = Vec<(Key, u128, State)>;
+
+/// Minimal [`Explore`] adapter used by [`Checker::add_prepared_state`] if late tableau expansion
+/// ever needs to re-enumerate successors of an already-visited state.
+struct ParallelExplore<'a, S: Successors + Sync + ?Sized> {
+    successors: &'a S,
+    evaluator: &'a Evaluator,
+    plan: &'a Plan,
+    fingerprinter: &'a Fingerprinter,
+    tlc_order: &'a [usize],
+    seen: &'a Seen,
+}
+
+impl<S: Successors + Sync + ?Sized> ParallelExplore<'_, S> {
+    fn tlc_fp(&self, state: &State) -> Result<u64, String> {
+        let state = self.fingerprinter.representative(self.evaluator, state)?;
+        match self.plan.view {
+            Some(view) => {
+                let value = self
+                    .evaluator
+                    .eval_def(view, Some(&state))
+                    .map_err(|error| error.to_string())?;
+                tla_tools_eval::tlc_fingerprint(std::slice::from_ref(&value))
+            }
+            None => {
+                let values: Vec<tla_tools_eval::Value> =
+                    self.tlc_order.iter().map(|&index| state[index].clone()).collect();
+                tla_tools_eval::tlc_fingerprint(&values)
+            }
+        }
+    }
+}
+
+impl<S: Successors + Sync + ?Sized> Explore for ParallelExplore<'_, S> {
+    fn tlc_fingerprint(&self, state: &State) -> Result<u64, String> {
+        self.tlc_fp(state)
+    }
+
+    fn successors(&self, _index: u32, state: &State) -> Result<Vec<LiveSuccessor>, String> {
+        let Some(next) = self.plan.next else { return Ok(Vec::new()) };
+        let mut found = Vec::new();
+        self.successors
+            .next_states(next, state, &mut |successor| {
+                let is_in_model =
+                    all_hold(self.evaluator, &self.plan.constraints, &successor, None)?
+                        && all_hold(
+                            self.evaluator,
+                            &self.plan.action_constraints,
+                            state,
+                            Some(&successor),
+                        )?;
+                if is_in_model {
+                    let fp =
+                        self.fingerprinter.fingerprint(self.evaluator, &successor).map_err(fail)?;
+                    let index = self.seen.find_index(fp);
+                    found.push(LiveSuccessor { index, state: successor });
+                }
+                Ok(true)
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(found)
+    }
+}
+
+/// Searches with `workers` workers (including parallel liveness evaluation when `liveness` is
+/// `Some`). Gives up when the model has a violation, a deadlock, or an error, which the search
+/// with one worker reports, with whether it reported the initial states computed.
+#[allow(clippy::too_many_arguments)]
 pub fn search<S: Successors + Sync + ?Sized>(
     successors: &S,
     evaluator: &Evaluator,
     plan: &Plan,
     fingerprinter: &Fingerprinter,
     check_deadlock: bool,
+    tlc_order: &[usize],
+    mut liveness: Option<Checker<'_>>,
     workers: usize,
     progress: &Progress,
 ) -> Result<Search, bool> {
@@ -158,8 +250,17 @@ pub fn search<S: Successors + Sync + ?Sized>(
             stopped = true;
             return Ok(false);
         }
-        if is_in_model && seen.insert(fingerprint) {
-            initial.push(state);
+        if is_in_model {
+            let index = initial.len() as u32;
+            if seen.insert(fingerprint, index) {
+                if let Some(checker) = liveness.as_mut()
+                    && checker.add_initial_state(index, &state).is_err()
+                {
+                    stopped = true;
+                    return Ok(false);
+                }
+                initial.push(state);
+            }
         }
         Ok(true)
     });
@@ -176,26 +277,32 @@ pub fn search<S: Successors + Sync + ?Sized>(
             false => Err(true),
         };
     };
+    let explore =
+        ParallelExplore { successors, evaluator, plan, fingerprinter, tlc_order, seen: &seen };
     let mut ticker = Ticker::new();
     let mut states = initial;
+    let mut level_base_index: u32 = 0;
     while !states.is_empty() {
+        let record_edges = liveness.is_some();
         let level = Level {
             successors,
             evaluator,
             plan,
             fingerprinter,
             check_deadlock,
+            record_edges,
             seen: &seen,
             states: &states,
             taken: AtomicUsize::new(0),
             settled: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         };
-        let found: Vec<u64> = level.run(workers, || 0, |generated| level.expand(next, generated));
+        let found: Vec<Expanded> =
+            level.run(workers, Expanded::default, |expanded| level.expand(next, expanded));
         if level.stopped.load(Ordering::Relaxed) {
             return Err(true);
         }
-        generated += found.iter().sum::<u64>();
+        generated += found.iter().map(|part| part.generated).sum::<u64>();
         let settled: Vec<Settled> =
             level.run(workers, Settled::new, |settled| level.settle(settled));
         if level.stopped.load(Ordering::Relaxed) {
@@ -203,9 +310,44 @@ pub fn search<S: Successors + Sync + ?Sized>(
         }
         let mut next_states: Settled = settled.into_iter().flatten().collect();
         // The order the search with one worker finds them in.
-        next_states.sort_unstable_by_key(|(key, _)| *key);
+        next_states.sort_unstable_by_key(|(key, _, _)| *key);
         count_out_degrees(&mut out_degrees, states.len(), &next_states);
-        states = next_states.into_iter().map(|(_, state)| state).collect();
+
+        let next_base = distinct as u32;
+        if liveness.is_some() {
+            for (offset, &(_, fp, _)) in next_states.iter().enumerate() {
+                seen.set_index(fp, next_base + offset as u32);
+            }
+        }
+
+        if let Some(checker) = liveness.as_mut() {
+            let mut all_edges: Vec<(usize, Vec<(u128, State)>)> =
+                found.into_iter().flat_map(|part| part.edges).collect();
+            all_edges.sort_unstable_by_key(|(pos, _)| *pos);
+            let liveness_view: LivenessView<'_> = checker.view();
+            let prepared_chunks = prepare_liveness_parallel(
+                &liveness_view,
+                &explore,
+                &seen,
+                &states,
+                level_base_index,
+                &all_edges,
+                workers,
+            );
+            let Ok(mut prepared) = prepared_chunks else {
+                return Err(true);
+            };
+            prepared.sort_unstable_by_key(|item| item.index);
+            for item in prepared {
+                match checker.add_prepared_state(item, &explore) {
+                    Ok(None) => {}
+                    Ok(Some(_)) | Err(_) => return Err(true),
+                }
+            }
+        }
+
+        level_base_index = next_base;
+        states = next_states.into_iter().map(|(_, _, state)| state).collect();
         distinct += states.len() as u64;
         if !states.is_empty() {
             depth += 1;
@@ -216,7 +358,82 @@ pub fn search<S: Successors + Sync + ?Sized>(
             progress.report(Event::Progress(Counts { generated, distinct, queue, depth }));
         }
     }
+    if let Some(checker) = liveness.as_ref() {
+        match checker.find_violation() {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return Err(true),
+        }
+    }
     Ok(success(evaluator, generated, distinct, depth, out_degrees))
+}
+
+fn prepare_liveness_parallel<S: Successors + Sync + ?Sized>(
+    view: &LivenessView<'_>,
+    explore: &ParallelExplore<'_, S>,
+    seen: &Seen,
+    states: &[State],
+    level_base_index: u32,
+    edges: &[(usize, Vec<(u128, State)>)],
+    workers: usize,
+) -> Result<Vec<PreparedState>, ()> {
+    let taken = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let parts: Vec<Vec<PreparedState>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, || {
+                        let mut out = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return out;
+                            }
+                            let start = taken.fetch_add(CHUNK, Ordering::Relaxed);
+                            if start >= edges.len() {
+                                return out;
+                            }
+                            let end = (start + CHUNK).min(edges.len());
+                            for (pos, raw_succs) in &edges[start..end] {
+                                let live_succs: Vec<LiveSuccessor> = raw_succs
+                                    .iter()
+                                    .map(|(fp, succ_state)| LiveSuccessor {
+                                        index: seen.find_index(*fp),
+                                        state: succ_state.clone(),
+                                    })
+                                    .collect();
+                                match view.prepare_state(
+                                    level_base_index + *pos as u32,
+                                    &states[*pos],
+                                    &live_succs,
+                                    &|s| explore.tlc_fp(s),
+                                ) {
+                                    Ok(prepared) => out.push(prepared),
+                                    Err(_) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return out;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .expect("a worker thread starts")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    failed.store(true, Ordering::Relaxed);
+                    Vec::new()
+                })
+            })
+            .collect()
+    });
+    if failed.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    Ok(parts.into_iter().flatten().collect())
 }
 
 impl<S: Successors + Sync + ?Sized> Level<'_, S> {
@@ -253,8 +470,8 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
         })
     }
 
-    /// One worker's share of the level, adding the states it generates to `generated`.
-    fn expand(&self, next: tla_tools_resolve::DefId, generated: &mut u64) {
+    /// One worker's share of the level, adding the states it generates to `expanded`.
+    fn expand(&self, next: tla_tools_resolve::DefId, expanded: &mut Expanded) {
         loop {
             if self.stopped.load(Ordering::Relaxed) {
                 return;
@@ -264,8 +481,9 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
                 return;
             }
             let end = (start + CHUNK).min(self.states.len());
-            for (index, state) in self.states[start..end].iter().enumerate() {
-                match self.expand_state(next, (start + index) as u64, state, generated) {
+            for (offset, state) in self.states[start..end].iter().enumerate() {
+                let pos = start + offset;
+                match self.expand_state(next, pos, state, expanded) {
                     Ok(true) => {}
                     Ok(false) | Err(_) => {
                         self.stopped.store(true, Ordering::Relaxed);
@@ -276,18 +494,19 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
         }
     }
 
-    /// Expands `state`, the one at `index` in the level, as the search with one worker does,
+    /// Expands `state`, the one at `pos` in the level, as the search with one worker does,
     /// offering its successors in the model. `false` at what that search must report.
     fn expand_state(
         &self,
         next: tla_tools_resolve::DefId,
-        index: u64,
+        pos: usize,
         state: &State,
-        generated: &mut u64,
+        expanded: &mut Expanded,
     ) -> tla_tools_eval::Result<bool> {
         let (evaluator, plan) = (self.evaluator, self.plan);
         let mut count = 0u64;
         let mut holds = true;
+        let mut recorded = Vec::new();
         self.successors.next_states(next, state, &mut |successor| {
             let place = count as u32;
             count += 1;
@@ -304,11 +523,17 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
                 return Ok(false);
             }
             if is_in_model {
-                self.seen.offer(fingerprint, (index, place), &successor);
+                self.seen.offer(fingerprint, (pos as u64, place), &successor);
+                if self.record_edges {
+                    recorded.push((fingerprint, successor));
+                }
             }
             Ok(!self.stopped.load(Ordering::Relaxed))
         })?;
-        *generated += count;
+        expanded.generated += count;
+        if self.record_edges {
+            expanded.edges.push((pos, recorded));
+        }
         Ok(holds && !(count == 0 && self.check_deadlock))
     }
 
@@ -328,13 +553,15 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
                 let shard = &mut *shard;
                 for candidate in shard.level.drain() {
                     let fingerprint = candidate.fingerprint;
-                    shard
-                        .seen
-                        .insert_unique(fingerprint as u64, fingerprint, |&found| found as u64);
-                    settled.push((candidate.key, candidate.state));
+                    shard.seen.insert_unique(
+                        fingerprint as u64,
+                        (fingerprint, u32::MAX),
+                        |&(found, _)| found as u64,
+                    );
+                    settled.push((candidate.key, fingerprint, candidate.state));
                 }
             }
-            for (_, state) in &settled[start..] {
+            for (_, _, state) in &settled[start..] {
                 if !all_hold(self.evaluator, &self.plan.invariants, state, None).unwrap_or(false) {
                     self.stopped.store(true, Ordering::Relaxed);
                     return;
@@ -346,12 +573,12 @@ impl<S: Successors + Sync + ?Sized> Level<'_, S> {
 
 /// Adds the out-degrees of the states of a level: how many new states each found, from the new
 /// states of the next level in their order.
-fn count_out_degrees(out_degrees: &mut [u64], expanded: usize, next: &[(Key, State)]) {
+fn count_out_degrees(out_degrees: &mut [u64], expanded: usize, next: &[(Key, u128, State)]) {
     let mut with_new = 0usize;
     let mut position = 0;
     while position < next.len() {
         let parent = next[position].0.0;
-        let run = next[position..].iter().take_while(|((found, _), _)| *found == parent).count();
+        let run = next[position..].iter().take_while(|((found, _), _, _)| *found == parent).count();
         out_degrees[run.min(OUT_DEGREE_BUCKETS - 1)] += 1;
         with_new += 1;
         position += run;
@@ -504,5 +731,27 @@ mod tests {
         // Printing is an effect another order could show.
         let found = outcomes((SPEC, "SPECIFICATION Spec\nINVARIANT Printed\nCHECK_DEADLOCK FALSE"));
         assert!(found.iter().all(|outcome| summary(outcome) == summary(&found[0])));
+    }
+
+    #[test]
+    fn checks_liveness_in_parallel_as_one_worker_does() {
+        let live_spec = "Init == x \\in {0, 1}\n\
+            Next == x < 50 /\\ x' = x + 1\n\
+            FairSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+            ReachesFifty == <>(x = 50)\n\
+            NeverReachesSixty == <>(x = 60)";
+        let passing = outcomes((
+            live_spec,
+            "SPECIFICATION FairSpec\nPROPERTY ReachesFifty\nCHECK_DEADLOCK FALSE",
+        ));
+        assert_eq!(passing[0].status, Status::Success);
+        assert!(passing.iter().all(|outcome| summary(outcome) == summary(&passing[0])));
+
+        let failing = outcomes((
+            live_spec,
+            "SPECIFICATION FairSpec\nPROPERTY NeverReachesSixty\nCHECK_DEADLOCK FALSE",
+        ));
+        assert_eq!(failing[0].status, Status::LivenessViolation);
+        assert!(failing.iter().all(|outcome| summary(outcome) == summary(&failing[0])));
     }
 }

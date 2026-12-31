@@ -43,6 +43,9 @@ pub struct Args {
     /// Don't generate the trace exploration spec (tla-rs generates none).
     #[arg(long = "noGenerateSpecTE")]
     pub no_generate_spec_te: bool,
+    /// Clean up TLC's state directory after checking (ignored: tla-rs writes none).
+    #[arg(long)]
+    pub cleanup: bool,
     /// A directory of modules the spec uses, as TLC's `-DTLA-Library`. May be repeated.
     #[arg(long, value_name = "DIR")]
     pub library: Vec<PathBuf>,
@@ -98,6 +101,7 @@ const LONG_OPTIONS: &[&str] = &[
     "lncheck",
     "metadir",
     "noGenerateSpecTE",
+    "cleanup",
     "library",
     "help",
     "version",
@@ -220,12 +224,13 @@ mod tests {
             "final",
             "-metadir",
             "states",
+            "-cleanup",
             "-noGenerateSpecTE",
             "Spec.tla",
         ]);
         assert_eq!(args.config, Some(PathBuf::from("Other.cfg")));
         assert_eq!(args.workers, Workers::Auto);
-        assert!(args.deadlock && args.nowarning && args.no_generate_spec_te);
+        assert!(args.deadlock && args.nowarning && args.cleanup && args.no_generate_spec_te);
         assert_eq!(args.seed, -4);
         assert_eq!(args.fp, Some(0));
         assert_eq!(args.lncheck.as_deref(), Some("final"));
